@@ -1,42 +1,46 @@
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { useRef, useState } from "react";
-import { Animated, Easing, Platform, Pressable, Text, View, type ViewStyle } from "react-native";
+import {
+  bgImageStyle,
+  hitSlop,
+  parseRgb,
+  typography,
+  type PluginPlatform,
+  type TypographyStyle,
+} from "@astrosheep/paseo-ui/theme";
+import { useMemo, useRef, useState } from "react";
+import { Animated, Easing, Pressable, Text, View, type ViewStyle } from "react-native";
 import type { PerceptionData } from "../shared/perception.ts";
 import { lightness, oklch, timeHue, type Rgb } from "../shared/tint.ts";
 
-const LINE_HEIGHT = 20;
 const PARAGRAPH_GAP = 6;
-/** Collapsed preview: four lines, but only when folding hides more than one extra line. */
-const COLLAPSED_HEIGHT = 4 * LINE_HEIGHT;
-const FOLD_THRESHOLD = COLLAPSED_HEIGHT + LINE_HEIGHT;
-/** Native tool rows are 32px; one perception line (20px) plus 6px above and below matches them. */
+/** Native tool rows are 32px; one perception line (~20px) plus 6px above and below matches them. */
 const ROW_PAD_Y = 6;
 
-const hexRgb = (color: string): Rgb | undefined => {
-  const hex = /^#([0-9a-f]{6})$/i.exec(color.trim())?.[1];
-  return hex ? ([0, 2, 4].map((at) => parseInt(hex.slice(at, at + 2), 16)) as Rgb) : undefined;
+const toRgb = (color: string, fallback: Rgb): Rgb => {
+  const parsed = parseRgb(color);
+  return parsed ? [parsed[0], parsed[1], parsed[2]] : fallback;
 };
 const css = ([r, g, b]: Rgb, alpha = 1) => `rgba(${r},${g},${b},${alpha})`;
 
 /** Native-parity gradient style: iOS/Android Fabric (`experimental_backgroundImage`) + Web (`backgroundImage`). */
-const bgGradient = (value: string): ViewStyle =>
-  (Platform.OS === "web"
-    ? { backgroundImage: value }
-    : { experimental_backgroundImage: value }) as ViewStyle;
+const bgGradient = (platform: PluginPlatform, value: string): ViewStyle =>
+  bgImageStyle(platform, [{ image: value }]) as ViewStyle;
 
-/** Head light sized to the first (up to four) visible lines; taller bodies keep the same source. */
-function focalGeometry(visibleHeight: number) {
-  const lines = Math.max(1, Math.min(4, Math.round(visibleHeight / LINE_HEIGHT)));
-  if (lines === 1) return { peakY: 10, bloomTop: 15, bloomBot: 17, spillTop: 19, spillBot: 22, rightW: 184 };
-  if (lines === 2) return { peakY: 18, bloomTop: 22, bloomBot: 30, spillTop: 26, spillBot: 36, rightW: 210 };
-  if (lines === 3) return { peakY: 23, bloomTop: 27, bloomBot: 44, spillTop: 31, spillBot: 50, rightW: 224 };
-  return { peakY: 23, bloomTop: 28, bloomBot: 56, spillTop: 32, spillBot: 64, rightW: 238 };
+/** Head light sized to the first (up to four) visible lines; scales proportionally with dynamic `lineHeight`. */
+function focalGeometry(visibleHeight: number, lineHeight: number) {
+  const lines = Math.max(1, Math.min(4, Math.round(visibleHeight / lineHeight)));
+  const scale = lineHeight / 20;
+  const s = (v: number) => Math.round(v * scale);
+  if (lines === 1) return { peakY: s(10), bloomTop: s(15), bloomBot: s(17), spillTop: s(19), spillBot: s(22), rightW: 184 };
+  if (lines === 2) return { peakY: s(18), bloomTop: s(22), bloomBot: s(30), spillTop: s(26), spillBot: s(36), rightW: 210 };
+  if (lines === 3) return { peakY: s(23), bloomTop: s(27), bloomBot: s(44), spillTop: s(31), spillBot: s(50), rightW: 224 };
+  return { peakY: s(23), bloomTop: s(28), bloomBot: s(56), spillTop: s(32), spillBot: s(64), rightW: 238 };
 }
 
 function opticsFor(theme: PluginTimelineItemProps["theme"], at: Date) {
-  const bg = hexRgb(theme.colors.surface0) ?? [18, 18, 20];
-  const muted = hexRgb(theme.colors.foregroundMuted) ?? [161, 161, 170];
-  const fg = hexRgb(theme.colors.foreground) ?? [244, 244, 245];
+  const bg = toRgb(theme.colors.surface0, [18, 18, 20]);
+  const muted = toRgb(theme.colors.foregroundMuted, [161, 161, 170]);
+  const fg = toRgb(theme.colors.foreground, [244, 244, 245]);
   const bgL = lightness(bg);
   const mutedL = lightness(muted);
   const fgL = lightness(fg);
@@ -51,16 +55,16 @@ function opticsFor(theme: PluginTimelineItemProps["theme"], at: Date) {
   const coolDist = Math.abs((((h - 240) + 540) % 360) - 180);
   const coolTrim = coolDist < 90 ? 1 - 0.24 * (0.5 + 0.5 * Math.cos((coolDist * Math.PI) / 90)) : 1;
 
-  const hot = oklch(isDark ? 0.955 : 0.78 + 0.06 * warmLift, (isDark ? 0.016 : 0.054) * coolTrim, h);
-  const core = oklch(isDark ? 0.875 : 0.63 + 0.08 * warmLift, (isDark ? 0.048 : 0.084) * coolTrim, h);
-  const aura = oklch(isDark ? 0.75 : 0.74 + 0.06 * warmLift, (isDark ? 0.082 : 0.078) * coolTrim, h);
-  const spill = oklch(isDark ? 0.72 : 0.81 + 0.04 * warmLift, (isDark ? 0.070 : 0.072) * coolTrim, h);
+  const hot = oklch(isDark ? 0.955 : 0.72 + 0.04 * warmLift, (isDark ? 0.016 : 0.068 + 0.018 * warmLift) * coolTrim, h);
+  const core = oklch(isDark ? 0.875 : 0.59 + 0.05 * warmLift, (isDark ? 0.048 : 0.098 + 0.022 * warmLift) * coolTrim, h);
+  const aura = oklch(isDark ? 0.75 : 0.70 + 0.04 * warmLift, (isDark ? 0.082 : 0.092 + 0.018 * warmLift) * coolTrim, h);
+  const spill = oklch(isDark ? 0.72 : 0.76 + 0.03 * warmLift, (isDark ? 0.070 : 0.085 + 0.016 * warmLift) * coolTrim, h);
   const text = oklch(clamp(isDark ? mutedL + (fgL - mutedL) * 0.42 : mutedL - (mutedL - fgL) * 0.28), 0.005, h);
   const cue = oklch(isDark ? 0.77 : 0.54 + 0.05 * warmLift, 0.050 * coolTrim, h);
   return { bg, isDark, hot, core, aura, spill, text: css(text), cue };
 }
 
-function MistFade({ bg }: { bg: Rgb }) {
+function MistFade({ bg, platform }: { bg: Rgb; platform: PluginPlatform }) {
   return (
     <View
       pointerEvents="none"
@@ -71,6 +75,7 @@ function MistFade({ bg }: { bg: Rgb }) {
         bottom: 0,
         height: 40,
         ...bgGradient(
+          platform,
           `linear-gradient(180deg, ${css(bg, 0)} 0%, ${css(bg, 0.08)} 24%, ${css(bg, 0.34)} 50%, ${css(bg, 0.72)} 74%, ${css(bg, 0.94)} 90%, ${css(bg, 1)} 100%)`,
         ),
       }}
@@ -100,6 +105,7 @@ function MicroChevron({ color, progress }: { color: string; progress: Animated.V
 
 /** Single-source asymmetric 2D radiance anchored on `(7, cy)` — zero seams, zero hard edges. */
 function AsymmetricSpill({
+  platform,
   color,
   peak,
   cy,
@@ -107,6 +113,7 @@ function AsymmetricSpill({
   botH,
   rightW,
 }: {
+  platform: PluginPlatform;
   color: Rgb;
   peak: number;
   cy: number;
@@ -119,19 +126,19 @@ function AsymmetricSpill({
     <>
       <View
         pointerEvents="none"
-        style={{ position: "absolute", left: -8, top: cy - topH, width: 15, height: topH, ...bgGradient(`radial-gradient(ellipse 100% 100% at 100% 100%, ${stops})`) }}
+        style={{ position: "absolute", left: -8, top: cy - topH, width: 15, height: topH, ...bgGradient(platform, `radial-gradient(ellipse 100% 100% at 100% 100%, ${stops})`) }}
       />
       <View
         pointerEvents="none"
-        style={{ position: "absolute", left: 7, top: cy - topH, width: rightW, height: topH, ...bgGradient(`radial-gradient(ellipse 100% 100% at 0% 100%, ${stops})`) }}
+        style={{ position: "absolute", left: 7, top: cy - topH, width: rightW, height: topH, ...bgGradient(platform, `radial-gradient(ellipse 100% 100% at 0% 100%, ${stops})`) }}
       />
       <View
         pointerEvents="none"
-        style={{ position: "absolute", left: -8, top: cy, width: 15, height: botH, ...bgGradient(`radial-gradient(ellipse 100% 100% at 100% 0%, ${stops})`) }}
+        style={{ position: "absolute", left: -8, top: cy, width: 15, height: botH, ...bgGradient(platform, `radial-gradient(ellipse 100% 100% at 100% 0%, ${stops})`) }}
       />
       <View
         pointerEvents="none"
-        style={{ position: "absolute", left: 7, top: cy, width: rightW, height: botH, ...bgGradient(`radial-gradient(ellipse 100% 100% at 0% 0%, ${stops})`) }}
+        style={{ position: "absolute", left: 7, top: cy, width: rightW, height: botH, ...bgGradient(platform, `radial-gradient(ellipse 100% 100% at 0% 0%, ${stops})`) }}
       />
     </>
   );
@@ -139,12 +146,14 @@ function AsymmetricSpill({
 
 /** C1-continuous two-half vertical ellipse centered horizontally at `x = 7` and vertically at `cy`. */
 function TaperedEllipse({
+  platform,
   width,
   cy,
   topH,
   botH,
   stops,
 }: {
+  platform: PluginPlatform;
   width: number;
   cy: number;
   topH: number;
@@ -162,7 +171,7 @@ function TaperedEllipse({
           top: cy - topH,
           width,
           height: topH,
-          ...bgGradient(`radial-gradient(ellipse 50% 100% at 50% 100%, ${stops})`),
+          ...bgGradient(platform, `radial-gradient(ellipse 50% 100% at 50% 100%, ${stops})`),
         }}
       />
       <Animated.View
@@ -173,7 +182,7 @@ function TaperedEllipse({
           top: cy,
           width,
           height: botH,
-          ...bgGradient(`radial-gradient(ellipse 50% 100% at 50% 0%, ${stops})`),
+          ...bgGradient(platform, `radial-gradient(ellipse 50% 100% at 50% 0%, ${stops})`),
         }}
       />
     </>
@@ -181,26 +190,28 @@ function TaperedEllipse({
 }
 
 /** Bottom edge of the fourth rendered line, so the fold never slices a line or lands in a paragraph gap. */
-function foldLine(heights: number[]): number {
+function foldLine(heights: number[], lineHeight: number, collapsedHeight: number): number {
   let top = 0;
   let seen = 0;
   for (const height of heights) {
-    const lines = Math.max(1, Math.round(height / LINE_HEIGHT));
-    if (seen + lines >= 4) return top + (4 - seen) * LINE_HEIGHT;
+    const lines = Math.max(1, Math.round(height / lineHeight));
+    if (seen + lines >= 4) return top + (4 - seen) * lineHeight;
     seen += lines;
     top += height + PARAGRAPH_GAP;
   }
-  return COLLAPSED_HEIGHT;
+  return collapsedHeight;
 }
 
 function Paragraphs({
   paragraphs,
   color,
+  textStyle,
   selectable,
   onParagraphLayout,
 }: {
   paragraphs: string[];
   color: string;
+  textStyle: TypographyStyle;
   selectable: boolean;
   onParagraphLayout?: (index: number, height: number) => void;
 }) {
@@ -212,9 +223,8 @@ function Paragraphs({
           selectable={selectable}
           onLayout={onParagraphLayout ? (event) => onParagraphLayout(index, event.nativeEvent.layout.height) : undefined}
           style={{
+            ...textStyle,
             color,
-            fontSize: 13,
-            lineHeight: LINE_HEIGHT,
             letterSpacing: 0.12,
             fontVariant: ["tabular-nums"],
             marginTop: index === 0 ? 0 : PARAGRAPH_GAP,
@@ -227,19 +237,26 @@ function Paragraphs({
   );
 }
 
-export function PerceptionRow({ item, theme, timestamp }: PluginTimelineItemProps<PerceptionData>) {
+export function PerceptionRow({ item, layout, theme, timestamp }: PluginTimelineItemProps<PerceptionData>) {
   const [expanded, setExpanded] = useState(false);
+  const platform = layout.platform;
+  const bodyType = useMemo(() => typography(theme, platform).base, [theme, platform]);
+  const lineHeight = bodyType.lineHeight ?? Math.round(bodyType.fontSize * 1.5);
+  /** Collapsed preview: four lines, but only when folding hides more than one extra line. */
+  const collapsedHeight = 4 * lineHeight;
+  const foldThreshold = collapsedHeight + lineHeight;
+
   const at = item.data.at === undefined ? timestamp : new Date(item.data.at);
   const o = opticsFor(theme, at);
   const paragraphs = item.data.text.split(/\n[ \t]*\n+/);
   const [heights, setHeights] = useState<number[]>([]);
   const measured = heights.length === paragraphs.length && heights.every((h) => h > 0);
   const fullHeight = measured ? heights.reduce((sum, h) => sum + h, 0) + PARAGRAPH_GAP * (heights.length - 1) : undefined;
-  const isLong = fullHeight !== undefined && fullHeight > FOLD_THRESHOLD;
-  const fold = isLong ? foldLine(heights) : 0;
+  const isLong = fullHeight !== undefined && fullHeight > foldThreshold;
+  const fold = isLong ? foldLine(heights, lineHeight, collapsedHeight) : 0;
   // Until measured, rest at the fold threshold so a long body never flashes at full height.
-  const resting = fullHeight === undefined ? FOLD_THRESHOLD : isLong ? (expanded ? fullHeight : fold) : fullHeight;
-  const g = focalGeometry(resting);
+  const resting = fullHeight === undefined ? foldThreshold : isLong ? (expanded ? fullHeight : fold) : fullHeight;
+  const g = focalGeometry(resting, lineHeight);
   const progress = useRef(new Animated.Value(0)).current;
   const toggle = () => {
     const next = !expanded;
@@ -264,7 +281,7 @@ export function PerceptionRow({ item, theme, timestamp }: PluginTimelineItemProp
     });
   };
 
-  const inset = resting <= LINE_HEIGHT ? 0.5 : resting <= 3 * LINE_HEIGHT ? 1 : 2;
+  const inset = resting <= lineHeight ? 0.5 : resting <= 3 * lineHeight ? 1 : 2;
   const lightTop = ROW_PAD_Y;
   const cy = lightTop + g.peakY;
   const slitTopH = Math.max(4, cy - (lightTop + inset));
@@ -284,6 +301,7 @@ export function PerceptionRow({ item, theme, timestamp }: PluginTimelineItemProp
   return (
     <Pressable
       onPress={isLong ? toggle : undefined}
+      hitSlop={isLong ? hitSlop : undefined}
       accessibilityRole={isLong ? "button" : undefined}
       accessibilityLabel={isLong ? (expanded ? "Collapse perception" : "Expand perception") : undefined}
       aria-expanded={isLong ? expanded : undefined}
@@ -296,6 +314,7 @@ export function PerceptionRow({ item, theme, timestamp }: PluginTimelineItemProp
       })}
     >
       <AsymmetricSpill
+        platform={platform}
         color={o.spill}
         peak={o.isDark ? 0.128 : 0.138}
         cy={cy}
@@ -303,9 +322,9 @@ export function PerceptionRow({ item, theme, timestamp }: PluginTimelineItemProp
         botH={g.spillBot}
         rightW={g.rightW}
       />
-      <TaperedEllipse width={18} cy={cy} topH={g.bloomTop} botH={g.bloomBot} stops={bloomStops} />
-      <TaperedEllipse width={3.5} cy={cy} topH={slitTopH} botH={sheathBotH} stops={sheathStops} />
-      <TaperedEllipse width={1.4} cy={cy} topH={coreTopH} botH={coreBotH} stops={coreStops} />
+      <TaperedEllipse platform={platform} width={18} cy={cy} topH={g.bloomTop} botH={g.bloomBot} stops={bloomStops} />
+      <TaperedEllipse platform={platform} width={3.5} cy={cy} topH={slitTopH} botH={sheathBotH} stops={sheathStops} />
+      <TaperedEllipse platform={platform} width={1.4} cy={cy} topH={coreTopH} botH={coreBotH} stops={coreStops} />
       <View>
         <View
           aria-hidden
@@ -314,27 +333,27 @@ export function PerceptionRow({ item, theme, timestamp }: PluginTimelineItemProp
           pointerEvents="none"
           style={{ position: "absolute", left: 0, right: 0, top: 0, opacity: 0 }}
         >
-          <Paragraphs paragraphs={paragraphs} color="transparent" selectable={false} onParagraphLayout={handleParagraphLayout} />
+          <Paragraphs paragraphs={paragraphs} color="transparent" textStyle={bodyType} selectable={false} onParagraphLayout={handleParagraphLayout} />
         </View>
         <Animated.View
           style={
             isLong
               ? { maxHeight: between(fold, fullHeight ?? fold), overflow: "hidden" }
               : fullHeight === undefined
-                ? { maxHeight: FOLD_THRESHOLD, overflow: "hidden" }
+                ? { maxHeight: foldThreshold, overflow: "hidden" }
                 : undefined
           }
         >
-          <Paragraphs paragraphs={paragraphs} color={o.text} selectable={expanded || !isLong} />
+          <Paragraphs paragraphs={paragraphs} color={o.text} textStyle={bodyType} selectable={expanded || !isLong} />
           {isLong ? (
             <Animated.View pointerEvents="none" style={{ position: "absolute", left: 0, right: 0, bottom: 0, top: 0, opacity: between(1, 0) }}>
-              <MistFade bg={o.bg} />
+              <MistFade bg={o.bg} platform={platform} />
             </Animated.View>
           ) : null}
         </Animated.View>
         {isLong ? (
-          // Collapsed, the chevron sits inside the bottom of the mist; expanded, it trails the last line.
-          <Animated.View style={{ height: 12, justifyContent: "flex-end", marginLeft: 0.5, marginTop: between(-5, 2) }}>
+          // Collapsed, the chevron sits cleanly beneath the mist without touching line-4 descenders.
+          <Animated.View style={{ height: 12, justifyContent: "flex-end", marginLeft: 0.5, marginTop: between(2, 4) }}>
             <MicroChevron color={css(o.cue, o.isDark ? 0.62 : 0.66)} progress={progress} />
           </Animated.View>
         ) : null}
