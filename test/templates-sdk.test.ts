@@ -7,7 +7,7 @@ import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import extension from "../src/index.ts";
-import { NAKED_ENTRY_TYPE } from "../src/souls.ts";
+import { ENTRY_TYPE, NAKED_ENTRY_TYPE } from "../src/souls.ts";
 
 // Real Pi lifecycle and tool loop; only the provider stream is replaced. No network or personal settings.
 test("SDK request projection preserves durable identity, tools and forced addenda through a template failure", async () => {
@@ -144,11 +144,19 @@ test("SDK naked mode strips all Pi and extension system sections down to the sou
     assert.equal(getCurrentSystemPrompt(requests[0].messages), `Only Faye ${model.id}`);
     assert.ok(getCurrentTools(requests[0].messages).some((tool) => tool.name === "read"));
 
-    // Turning naked off restores full Pi + extension sections with soul preamble.
+    // Soulless + naked strips the system prompt to empty while still keeping tools.
+    sessionManager.appendCustomEntry(ENTRY_TYPE, { version: 1, name: null, disabled: true });
+    await session.prompt("hello soulless naked");
+    assert.equal(requests.length, 2);
+    assert.equal(getCurrentSystemPrompt(requests[1].messages), "");
+    assert.ok(getCurrentTools(requests[1].messages).some((tool) => tool.name === "read"));
+
+    // Turning naked off and resetting soul restores full Pi + extension sections with soul preamble.
+    sessionManager.appendCustomEntry(ENTRY_TYPE, { version: 1, name: null });
     sessionManager.appendCustomEntry(NAKED_ENTRY_TYPE, { version: 1, naked: false });
     await session.prompt("hello full");
-    assert.equal(requests.length, 2);
-    const fullPrompt = getCurrentSystemPrompt(requests[1].messages);
+    assert.equal(requests.length, 3);
+    const fullPrompt = getCurrentSystemPrompt(requests[2].messages);
     assert.ok(fullPrompt.startsWith(`Only Faye ${model.id}`));
     assert.ok(fullPrompt.includes("<tools>"));
     assert.ok(fullPrompt.includes("<rules>"));

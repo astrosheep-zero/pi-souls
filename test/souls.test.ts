@@ -7,8 +7,8 @@ import { SessionManager, type BeforeAgentStartEventResult, type ExtensionAPI, ty
 import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import extension from "../src/index.ts";
-import { applyNakedSoul, applyNoTools, applySoul, replaceForcedPreamble } from "../src/prompt.ts";
-import { ENTRY_TYPE, NAKED_ENTRY_TYPE, NOTOOLS_ENTRY_TYPE, effectiveSoul, lastTimeNoteTimestamp, lastUserMessageTimestamp, readConfig, resolveNaked, resolveNoTools, resolveSoul, sessionNaked, sessionNoTools, sessionSoul, loadSoul, listSouls, readSoul, soulFile, soulPerceptionPath, unmatchableModelKeys } from "../src/souls.ts";
+import { applyNakedSoul, applySoul, applyToolsMode, replaceForcedPreamble } from "../src/prompt.ts";
+import { ENTRY_TYPE, NAKED_ENTRY_TYPE, TOOLS_ENTRY_TYPE, effectiveSoul, lastTimeNoteTimestamp, lastUserMessageTimestamp, readConfig, resolveNaked, resolveSoul, sessionNaked, sessionSoul, sessionTools, loadSoul, listSouls, readSoul, soulFile, soulPerceptionPath, unmatchableModelKeys } from "../src/souls.ts";
 import { HOUR_MS, timePerception } from "../src/time.ts";
 import { PERCEPTION_MESSAGE_TYPE, worldFor, type Moment } from "../src/perception.ts";
 
@@ -349,16 +349,17 @@ test("registered command persists selection, refuses missing files, skips no-ops
     assert.deepEqual(command.getArgumentCompletions("f"), null); // Bare names cannot switch.
     assert.deepEqual(command.getArgumentCompletions("@")?.map((item) => item.value), ["@clear", "@faye", "@reload"]);
     assert.deepEqual(command.getArgumentCompletions("@c")?.map((item) => item.value), ["@clear"]);
-    assert.deepEqual(command.getArgumentCompletions("")?.map((item) => item.value), ["@clear", "@faye", "@reload", "naked", "clear", "reset", "reload"]);
+    assert.deepEqual(command.getArgumentCompletions("")?.map((item) => item.value), ["@clear", "@faye", "@reload", "naked", "tools", "clear", "reset", "reload"]);
     assert.deepEqual(command.getArgumentCompletions("n")?.map((item) => item.value), ["naked"]);
     assert.deepEqual(command.getArgumentCompletions("naked ")?.map((item) => item.value), ["naked on", "naked off"]);
+    assert.deepEqual(command.getArgumentCompletions("tools ")?.map((item) => item.value), ["tools none", "tools rw", "tools reset"]);
     assert.deepEqual(command.getArgumentCompletions("r")?.map((item) => item.value), ["reset", "reload"]);
     assert.equal(command.getArgumentCompletions("zzz"), null);
 
     for (const input of ["faye", "@ faye"]) {
       await command.handler(input, ctx);
       assert.equal(sessionSoul(session.getBranch()), undefined);
-      assert.match(notices.at(-1)!, /Usage: \/soul \[@<name>\|naked\|clear\|reset\|reload\]/);
+      assert.match(notices.at(-1)!, /Usage: \/soul \[@<name>\|naked\|tools\|clear\|reset\|reload\]/);
     }
     assert.equal(entries(), 0);
     await command.handler("@faye", ctx);
@@ -588,6 +589,14 @@ test("naked projection leaves only the soul body and preserves tool declarations
   assert.equal(getCurrentSystemPrompt(plain as any), "Faye");
   const headless = applyNakedSoul([{ role: "user", content: "yo", timestamp: 6 }], "Faye");
   assert.equal(getCurrentSystemPrompt(headless as any), "Faye");
+
+  // Empty body strips the system prompt completely while keeping tools (unless combined with applyToolsMode).
+  const empty = applyNakedSoul(messages, "");
+  assert.equal(getCurrentSystemPrompt(empty as any), "");
+  assert.deepEqual(getCurrentTools(empty as any).map((tool) => tool.name), ["bash"]);
+  const emptyNoTools = applyToolsMode(empty, "none");
+  assert.equal(getCurrentSystemPrompt(emptyNoTools as any), "");
+  assert.deepEqual(getCurrentTools(emptyNoTools as any), []);
 });
 
 test("naked mode follows --naked and /soul naked overrides on the active branch, including reset, footer, and forced prompts", async () => {
@@ -602,7 +611,16 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
     let nakedFlag = false;
     let soullessFlag = false;
     let command!: { handler: (args: string, ctx: unknown) => Promise<void> };
+    const bus = new Map<string, ((data: unknown) => void)[]>();
+    const events = {
+      on: (channel: string, handler: (data: unknown) => void) => {
+        bus.set(channel, [...(bus.get(channel) ?? []), handler]);
+        return () => {};
+      },
+      emit: (channel: string, data: unknown) => { for (const handler of bus.get(channel) ?? []) handler(data); },
+    };
     const pi = {
+      events,
       registerFlag: () => {},
       getFlag: (name: string) => name === "naked" ? nakedFlag : name === "soulless" ? soullessFlag : false,
       getSettings: () => ({ soulsDir: dir, defaultSoul: "faye" }),
@@ -624,6 +642,21 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
       role: "system", content: "", sections: { preamble: "Pi", tools: "<tools>", rules: "<rules>", cwd: dir }, timestamp: 0,
     }];
     const request = () => handlers.get("context_with_system")![0]({ messages: system() }, ctx) as { messages: AgentMessage[] } | undefined;
+    const flagState = () => {
+      const query: { naked?: boolean } = {};
+      events.emit("pi-souls:state", query);
+      return query.naked;
+    };
+    const branchState = () => {
+      const query: { branch?: readonly unknown[]; naked?: boolean } = { branch: session.getBranch() };
+      events.emit("pi-souls:state", query);
+      return query.naked;
+    };
+
+    // Other extensions can ask for naked state; both forms answer, junk payloads are ignored.
+    assert.equal(flagState(), false);
+    assert.equal(branchState(), false);
+    for (const junk of [undefined, null, "naked", 0]) events.emit("pi-souls:state", junk);
 
     // Default: non-naked replaces only preamble.
     const normal = request()!;
@@ -637,6 +670,8 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
     const fromFlag = request()!;
     assert.equal(getCurrentSystemPrompt(fromFlag.messages as any), "Faye body");
     assert.equal(statuses.at(-1), "🦈 (naked)");
+    assert.equal(flagState(), true);
+    assert.equal(branchState(), true);
 
     // /soul naked toggles off for the session, overriding --naked.
     const beforeToggle = session.getLeafId();
@@ -645,6 +680,8 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
     assert.equal(resolveNaked(sessionNaked(session.getBranch()), nakedFlag), false);
     assert.match(notices.at(-1)!, /Naked: off/);
     assert.equal(statuses.at(-1), "🦈");
+    assert.equal(branchState(), false);
+    assert.equal(flagState(), true);
     const toggledOff = request()!;
     assert.ok(toggledOff.messages[0].role === "system" && toggledOff.messages[0].sections?.rules === "<rules>");
 
@@ -657,6 +694,7 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
     await command.handler("naked on", ctx);
     assert.equal(sessionNaked(session.getBranch()), true);
     assert.equal(statuses.at(-1), "🦈 (naked)");
+    assert.equal(branchState(), true);
     assert.equal(getCurrentSystemPrompt(request()!.messages as any), "Faye body");
 
     // Literal soul named @naked still selects the soul, independent of naked mode.
@@ -682,11 +720,19 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
     assert.equal(sessionSoul(session.getBranch()), undefined);
     assert.equal(sessionNaked(session.getBranch()), undefined);
     assert.equal(resolveNaked(sessionNaked(session.getBranch()), nakedFlag), true);
+    assert.equal(branchState(), true);
     assert.equal(getCurrentSystemPrompt(request()!.messages as any), "Faye body");
 
-    // When no soul is active (soulless), naked mode leaves Pi's prompt untouched.
+    // When no soul is active (soulless), naked mode strips Pi's prompt to empty (including forced prompts).
     soullessFlag = true;
-    assert.equal(request(), undefined);
+    const soullessNaked = request()!;
+    assert.equal(getCurrentSystemPrompt(soullessNaked.messages as any), "");
+    assert.equal(statuses.at(-1), "naked");
+    const soullessOptions: Record<string, unknown> = { cwd: dir, forceSystemPrompt: "Pi\n\nForced addendum" };
+    handlers.get("before_agent_start")![0]({ systemPromptOptions: soullessOptions }, ctx);
+    assert.equal(getCurrentSystemPrompt(request()!.messages as any), "");
+    assert.equal(soullessOptions.forceSystemPrompt, "");
+    handlers.get("agent_settled")![0]({ aborted: false }, ctx);
     soullessFlag = false;
 
     // Corrupted naked entry is repaired by /soul reset and follows branch navigation.
@@ -696,7 +742,10 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
     }
     session.appendCustomEntry(NAKED_ENTRY_TYPE, { version: 99 });
     assert.throws(() => sessionNaked(session.getBranch()), /Corrupted naked entry/);
+    assert.equal(branchState(), true);
     nakedFlag = false;
+    assert.equal(branchState(), false);
+    assert.equal(flagState(), false);
     await command.handler("reset", ctx);
     assert.equal(sessionNaked(session.getBranch()), undefined);
     assert.equal(resolveNaked(sessionNaked(session.getBranch()), nakedFlag), false);
@@ -705,44 +754,59 @@ test("naked mode follows --naked and /soul naked overrides on the active branch,
   }
 });
 
-test("notools projection strips every tool declaration, skills and tool deltas without touching history", () => {
-  const toolA = { name: "read", description: "read", parameters: { type: "object", properties: {} } } as any;
-  const toolB = { name: "bash", description: "bash", parameters: { type: "object", properties: {} } } as any;
+test("tools projection supports none and rw (read+write only, no edit) without touching history", () => {
+  const mk = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } }) as any;
+  const readTool = mk("read"), writeTool = mk("write"), editTool = mk("edit"), bashTool = mk("bash"), notesTool = mk("notes_read");
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const toolsBlock = "<tools>\n- read: Read file contents\n- bash: Execute bash commands\n- edit: Make precise file edits\n- write: Write content to a file\n\nIn addition to the tools above, you may have access to other custom tools.\n</tools>";
   const messages: AgentMessage[] = [
-    { role: "system", content: "extra", sections: { preamble: "Pi", tools: "<tools>read</tools>", rules: "r", skills: "s", cwd: "/tmp" }, toolsAdded: [toolA], timestamp: 10 },
+    {
+      role: "system", content: "extra",
+      sections: { preamble: "Pi", tools: toolsBlock, rules: "r", docs: "d", skills: "s", addendum: "a", project_context: "p", cwd: "/tmp", notesoup_protocol: "n", meantime: "m" },
+      toolsAdded: [readTool, bashTool, editTool, writeTool, notesTool], timestamp: 10,
+    },
     { role: "user", content: "hi", timestamp: 11 },
     { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], api: "test", provider: "test", model: "test", stopReason: "toolUse", usage, timestamp: 12 },
     { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "result" }], isError: false, timestamp: 13 },
-    { role: "system", content: "more", sections: { rules: "r2" }, timestamp: 14 },
-    { role: "system", content: "", sections: { skills: "x" }, toolsAdded: [toolB], toolsRemoved: [{ name: "read" }], timestamp: 15 },
+    { role: "system", content: "more", sections: { rules: "r2", cwd: "/other" }, timestamp: 14 },
+    { role: "system", content: "", sections: { skills: "x", meantime: "m2" }, toolsAdded: [mk("codemode")], toolsRemoved: [{ name: "bash" }], timestamp: 15 },
   ];
   const original = structuredClone(messages);
-  const projected = applyNoTools(messages);
-  assert.deepEqual(messages, original);
-  // Prior tool calls and results never block the strip.
-  assert.deepEqual(getCurrentTools(projected as any), []);
-  const prompt = getCurrentSystemPrompt(projected as any);
-  assert.ok(prompt.includes("<tools>\n(none)\n</tools>"));
-  assert.ok(!prompt.includes("<tools>read</tools>"));
-  assert.ok(!prompt.includes("<skills>"));
-  assert.equal(projected.length, 5);
-  assert.equal(projected[1], messages[1]);
-  assert.equal(projected[2], messages[2]);
-  assert.equal(projected[3], messages[3]);
-  const head = projected[0];
-  assert.ok(head.role === "system");
-  assert.equal(head.content, "extra");
-  assert.deepEqual(head.sections, { preamble: "Pi", tools: "<tools>\n(none)\n</tools>", rules: "r", cwd: "/tmp" });
-  assert.equal(head.toolsAdded, undefined);
-  assert.deepEqual(projected[4], { role: "system", content: "more", sections: { rules: "r2" }, timestamp: 14 });
 
-  const headless = applyNoTools([{ role: "user", content: "yo", timestamp: 6 }]);
+  // none: strips every tool and tool-bound section
+  const noneProjected = applyToolsMode(messages, "none");
+  assert.deepEqual(messages, original);
+  assert.deepEqual(getCurrentTools(noneProjected as any), []);
+  const nonePrompt = getCurrentSystemPrompt(noneProjected as any);
+  assert.ok(nonePrompt.includes("<tools>\n(none)\n</tools>"));
+  assert.ok(!nonePrompt.includes("r2") && !nonePrompt.includes("meantime") && !nonePrompt.includes("notesoup_protocol"));
+  assert.equal(noneProjected.length, 5);
+  const noneHead = noneProjected[0];
+  assert.ok(noneHead.role === "system");
+  assert.deepEqual(noneHead.sections, { preamble: "Pi", tools: "<tools>\n(none)\n</tools>", addendum: "a", project_context: "p", cwd: "/tmp" });
+  assert.equal(noneHead.toolsAdded, undefined);
+  assert.deepEqual(noneProjected[4], { role: "system", content: "more", sections: { cwd: "/other" }, timestamp: 14 });
+
+  // rw: keeps ONLY read and write (no edit, bash, notes_read, codemode) and rewrites <tools> to read+write snippets
+  const rwProjected = applyToolsMode(messages, "rw");
+  assert.deepEqual(messages, original);
+  assert.deepEqual(getCurrentTools(rwProjected as any).map((t) => t.name), ["read", "write"]);
+  const rwHead = rwProjected[0];
+  assert.ok(rwHead.role === "system");
+  assert.equal(rwHead.sections?.tools, "<tools>\n- read: Read file contents\n- write: Write content to a file\n</tools>");
+  assert.deepEqual(rwHead.sections, {
+    preamble: "Pi",
+    tools: "<tools>\n- read: Read file contents\n- write: Write content to a file\n</tools>",
+    addendum: "a", project_context: "p", cwd: "/tmp",
+  });
+  assert.equal(rwProjected.length, 5);
+
+  const headless = applyToolsMode([{ role: "user", content: "yo", timestamp: 6 }], "none");
   assert.deepEqual(headless, [{ role: "user", content: "yo", timestamp: 6 }]);
 });
 
-test("notools command toggles a session strip that survives /soul reset, soulless mode and naked mode", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "souls-notools-"));
+test("/soul tools sets none/rw/reset on the branch, reports state, resets with /soul reset, and composes with soulless and naked", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "souls-tools-"));
   try {
     writeFileSync(join(dir, "faye.md"), "---\nicon: 🦈\n---\nFaye body");
     const session = SessionManager.inMemory();
@@ -753,7 +817,16 @@ test("notools command toggles a session strip that survives /soul reset, soulles
     let soullessFlag = false;
     type Command = { handler: (args: string, ctx: unknown) => Promise<void>; getArgumentCompletions: (prefix: string) => { value: string }[] | null; description: string };
     const commands = new Map<string, Command>();
+    const bus = new Map<string, ((data: unknown) => void)[]>();
+    const events = {
+      on: (channel: string, handler: (data: unknown) => void) => {
+        bus.set(channel, [...(bus.get(channel) ?? []), handler]);
+        return () => {};
+      },
+      emit: (channel: string, data: unknown) => { for (const handler of bus.get(channel) ?? []) handler(data); },
+    };
     const pi = {
+      events,
       registerFlag: () => {},
       getFlag: (name: string) => name === "naked" ? nakedFlag : name === "soulless" ? soullessFlag : false,
       getSettings: () => ({ soulsDir: dir, defaultSoul: "faye" }),
@@ -763,12 +836,13 @@ test("notools command toggles a session strip that survives /soul reset, soulles
       on: (name: string, callback: (event: unknown, ctx: unknown) => unknown) => { handlers.set(name, [...(handlers.get(name) ?? []), callback]); },
     } as unknown as ExtensionAPI;
     extension(pi);
-    const notools = commands.get("notools")!;
+    assert.equal(commands.has("notools"), false, "standalone /notools command is replaced by /soul tools");
     const soul = commands.get("soul")!;
-    assert.equal(notools.description, "Toggle tool declarations: /notools [on|off]");
-    assert.deepEqual(notools.getArgumentCompletions("")?.map((item) => item.value), ["on", "off"]);
-    assert.deepEqual(notools.getArgumentCompletions("o")?.map((item) => item.value), ["on", "off"]);
-    assert.equal(notools.getArgumentCompletions("x"), null);
+    const toolsState = () => {
+      const query: { branch?: readonly unknown[]; tools?: string | null } = { branch: session.getBranch() };
+      events.emit("pi-souls:state", query);
+      return query.tools;
+    };
     const ctx = {
       cwd: dir, model, sessionManager: session, isIdle: () => true, hasUI: true,
       getSystemPromptOptions: () => ({ cwd: dir }),
@@ -777,90 +851,120 @@ test("notools command toggles a session strip that survives /soul reset, soulles
         setStatus: (_key: string, text: string | undefined) => statuses.push(text),
       },
     } as unknown as ExtensionContext;
-    const tool = { name: "read", description: "read", parameters: { type: "object", properties: {} } } as any;
+    const mk = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } }) as any;
     const system = (): AgentMessage[] => [{
-      role: "system", content: "base", sections: { preamble: "Pi", tools: "<tools>read</tools>", rules: "<rules>", skills: "<skills>" }, toolsAdded: [tool], timestamp: 0,
+      role: "system", content: "base",
+      sections: { preamble: "Pi", tools: "<tools>\n- read: Read\n- write: Write\n- edit: Edit\n- bash: Bash\n</tools>", rules: "<rules>", skills: "<skills>" },
+      toolsAdded: [mk("read"), mk("write"), mk("edit"), mk("bash")], timestamp: 0,
     }];
     const request = () => handlers.get("context_with_system")![0]({ messages: system() }, ctx) as { messages: AgentMessage[] } | undefined;
 
     handlers.get("before_agent_start")![0]({ systemPromptOptions: { cwd: dir } }, ctx);
-    assert.equal(getCurrentTools(request()!.messages as any).length, 1);
+    assert.equal(toolsState(), null);
+    assert.equal(getCurrentTools(request()!.messages as any).length, 4);
     assert.equal(statuses.at(-1), "🦈");
 
-    await notools.handler("on", ctx);
-    assert.equal(sessionNoTools(session.getBranch()), true);
-    assert.equal(resolveNoTools(sessionNoTools(session.getBranch())), true);
-    assert.equal(statuses.at(-1), "🦈 (notools)");
-    const stripped = request()!;
-    assert.deepEqual(getCurrentTools(stripped.messages as any), []);
-    const head = stripped.messages[0];
-    assert.ok(head.role === "system");
-    assert.equal(head.content, "base");
-    assert.equal(head.sections?.tools, "<tools>\n(none)\n</tools>");
-    assert.equal(head.sections?.skills, undefined);
-    assert.equal(head.sections?.rules, "<rules>");
-    assert.equal(head.sections?.preamble, "Faye body");
-    assert.equal(head.toolsAdded, undefined);
-    assert.ok(getCurrentSystemPrompt(stripped.messages as any).includes("<tools>\n(none)\n</tools>"));
+    // reset while already default is a no-op
+    const initialLen = session.getBranch().length;
+    await soul.handler("tools reset", ctx);
+    assert.equal(session.getBranch().length, initialLen);
+    assert.match(notices.at(-1)!, /Tools: already default/);
 
-    const afterOn = session.getBranch().length;
-    await notools.handler("on", ctx);
-    assert.equal(session.getBranch().length, afterOn);
-    assert.match(notices.at(-1)!, /No tools: already on/);
+    // rw: keeps read + write only (no edit, no bash)
+    await soul.handler("tools rw", ctx);
+    assert.equal(sessionTools(session.getBranch()), "rw");
+    assert.equal(toolsState(), "rw");
+    assert.equal(statuses.at(-1), "🦈 (tools: rw)");
+    const rwReq = request()!;
+    assert.deepEqual(getCurrentTools(rwReq.messages as any).map((t) => t.name), ["read", "write"]);
+    const rwHead = rwReq.messages[0];
+    assert.ok(rwHead.role === "system");
+    assert.equal(rwHead.sections?.tools, "<tools>\n- read: Read\n- write: Write\n</tools>");
+    assert.equal(rwHead.sections?.rules, undefined);
+    assert.equal(rwHead.sections?.skills, undefined);
+    assert.equal(rwHead.sections?.preamble, "Faye body");
 
-    await notools.handler("off", ctx);
-    assert.equal(sessionNoTools(session.getBranch()), false);
+    // none: strips all tools
+    await soul.handler("tools none", ctx);
+    assert.equal(toolsState(), "none");
+    assert.equal(statuses.at(-1), "🦈 (tools: none)");
+    assert.deepEqual(getCurrentTools(request()!.messages as any), []);
+
+    // no-op repeat and bare status
+    const afterNone = session.getBranch().length;
+    await soul.handler("tools none", ctx);
+    assert.equal(session.getBranch().length, afterNone);
+    assert.match(notices.at(-1)!, /Tools: already none/);
+    await soul.handler("tools", ctx);
+    assert.match(notices.at(-1)!, /Tools: none\. Usage: \/soul tools <none\|rw\|reset>/);
+
+    // branch navigation replays tools mode
+    const noneLeaf = session.getLeafId()!;
+    await soul.handler("tools reset", ctx);
+    assert.equal(sessionTools(session.getBranch()), undefined);
+    assert.equal(toolsState(), null);
     assert.equal(statuses.at(-1), "🦈");
-    assert.equal(getCurrentTools(request()!.messages as any).length, 1);
+    assert.equal(getCurrentTools(request()!.messages as any).length, 4);
+    session.branch(noneLeaf);
+    assert.equal(toolsState(), "none");
 
-    await notools.handler("", ctx);
-    assert.match(notices.at(-1)!, /No tools: on/);
-    const onLeaf = session.getLeafId()!;
-    await notools.handler("off", ctx);
-    assert.equal(sessionNoTools(session.getBranch()), false);
-    session.branch(onLeaf);
-    assert.equal(sessionNoTools(session.getBranch()), true);
-
+    // invalid arg (including old "all") rejected without mutating branch
     const beforeInvalid = session.getBranch().length;
-    await notools.handler("maybe", ctx);
-    assert.match(notices.at(-1)!, /Usage: \/notools \[on\|off\]/);
-    assert.equal(session.getBranch().length, beforeInvalid);
+    for (const bad of ["tools maybe", "tools all"]) {
+      await soul.handler(bad, ctx);
+      assert.match(notices.at(-1)!, /Usage: \/soul tools <none\|rw\|reset>/);
+      assert.equal(session.getBranch().length, beforeInvalid);
+    }
 
-    // Corrupted entries fail closed, and /notools off repairs them.
-    session.appendCustomEntry(NOTOOLS_ENTRY_TYPE, { version: 99 });
-    assert.throws(() => sessionNoTools(session.getBranch()), /Corrupted notools entry/);
+    // Corrupted entries fail closed, and /soul tools reset repairs them.
+    session.appendCustomEntry(TOOLS_ENTRY_TYPE, { version: 99 });
+    assert.throws(() => sessionTools(session.getBranch()), /Corrupted tools entry/);
     assert.equal(request(), undefined);
-    await notools.handler("off", ctx);
-    assert.equal(sessionNoTools(session.getBranch()), false);
-    assert.equal(getCurrentTools(request()!.messages as any).length, 1);
+    await soul.handler("tools reset", ctx);
+    assert.equal(sessionTools(session.getBranch()), undefined);
+    assert.equal(toolsState(), null);
+    assert.equal(getCurrentTools(request()!.messages as any).length, 4);
 
-    // Orthogonal to /soul: /soul reset clears soul and naked state, never notools.
-    await notools.handler("on", ctx);
+    // /soul reset clears soul, naked, and tools back to defaults.
+    await soul.handler("tools rw", ctx);
     await soul.handler("@faye", ctx);
     await soul.handler("reset", ctx);
     assert.equal(sessionSoul(session.getBranch()), undefined);
     assert.equal(sessionNaked(session.getBranch()), undefined);
-    assert.equal(sessionNoTools(session.getBranch()), true);
-    assert.equal(statuses.at(-1), "🦈 (notools)");
+    assert.equal(sessionTools(session.getBranch()), undefined);
+    assert.equal(toolsState(), null);
+    assert.equal(statuses.at(-1), "🦈");
 
     // With no active soul the strip still applies and the footer says so.
+    await soul.handler("tools rw", ctx);
     soullessFlag = true;
-    assert.deepEqual(getCurrentTools(request()!.messages as any), []);
-    assert.equal(statuses.at(-1), "notools");
+    assert.deepEqual(getCurrentTools(request()!.messages as any).map((t) => t.name), ["read", "write"]);
+    assert.equal(statuses.at(-1), "tools: rw");
     await soul.handler("", ctx);
-    assert.match(notices.at(-1)!, /Soul: none \(soulless, notools\)/);
+    assert.match(notices.at(-1)!, /Soul: none \(soulless, tools: rw\)/);
     soullessFlag = false;
 
-    // Combined with naked mode: only the soul body remains, tools are still stripped.
+    // Combined with naked mode: only the soul body remains, rw keeps read+write.
     nakedFlag = true;
     const options: Record<string, unknown> = { cwd: dir, forceSystemPrompt: "Pi\n\nForced addendum" };
     handlers.get("before_agent_start")![0]({ systemPromptOptions: options }, ctx);
-    const nakedStripped = request()!;
-    assert.equal(statuses.at(-1), "🦈 (naked, notools)");
-    assert.equal(getCurrentSystemPrompt(nakedStripped.messages as any), "Faye body");
-    assert.deepEqual(getCurrentTools(nakedStripped.messages as any), []);
+    const nakedRw = request()!;
+    assert.equal(statuses.at(-1), "🦈 (naked, tools: rw)");
+    assert.equal(getCurrentSystemPrompt(nakedRw.messages as any), "Faye body");
+    assert.deepEqual(getCurrentTools(nakedRw.messages as any).map((t) => t.name), ["read", "write"]);
     assert.equal(options.forceSystemPrompt, "Faye body");
     handlers.get("agent_settled")![0]({ aborted: false }, ctx);
+
+    // Soulless + naked + tools none: empty system prompt and no tools.
+    await soul.handler("tools none", ctx);
+    soullessFlag = true;
+    const soullessNakedStripped = request()!;
+    assert.equal(statuses.at(-1), "naked, tools: none");
+    assert.equal(getCurrentSystemPrompt(soullessNakedStripped.messages as any), "");
+    assert.deepEqual(getCurrentTools(soullessNakedStripped.messages as any), []);
+    await soul.handler("", ctx);
+    assert.match(notices.at(-1)!, /Soul: none \(soulless, naked, tools: none\)/);
+    soullessFlag = false;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

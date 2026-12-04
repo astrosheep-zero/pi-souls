@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ToolsMode } from "./souls.ts";
 
 type SystemMessage = Extract<AgentMessage, { role: "system" }>;
 
@@ -31,7 +32,8 @@ function nakedSystemMessage(message: SystemMessage, content: string): SystemMess
 
 /**
  * Naked request-only projection: strip all system prompt sections and extra system text so the
- * prompt is strictly the soul body, while preserving tool declarations in place.
+ * prompt is strictly the soul body (or empty when soulless), while preserving tool declarations
+ * in place.
  */
 export function applyNakedSoul(messages: AgentMessage[], body: string): AgentMessage[] {
   let placed = false;
@@ -54,13 +56,40 @@ export function applyNakedSoul(messages: AgentMessage[], body: string): AgentMes
   return result;
 }
 
+const RESTRICTED_TOOLS_KEPT_SECTIONS = new Set(["preamble", "addendum", "project_context", "cwd"]);
+const RW_TOOLS = new Set(["read", "write"]);
+
+function renderToolsSection(original: string, allowed: ReadonlySet<string>, keptToolNames: readonly string[]): string {
+  if (allowed.size === 0) return "<tools>\n(none)\n</tools>";
+  const snippetLines = original
+    .split("\n")
+    .filter((line) => {
+      const match = /^- ([a-zA-Z0-9_-]+):/.exec(line);
+      return match !== null && allowed.has(match[1]!);
+    });
+  if (snippetLines.length > 0) return `<tools>\n${snippetLines.join("\n")}\n</tools>`;
+  const names = [...new Set(keptToolNames)].filter((name) => allowed.has(name));
+  return names.length > 0 ? `<tools>\n${names.map((name) => `- ${name}`).join("\n")}\n</tools>` : "<tools>\n(none)\n</tools>";
+}
+
 /**
- * Notools request-only projection: remove every tool declaration from every system message,
- * whether the transcript already contains tool calls or not. The leading system prompt keeps its
- * sections (with an empty tools tag) so the model still sees where tools used to be documented;
- * later deltas shrink to whatever real instructions they carried.
+ * Request-only tool-mode projection:
+ * - `"none"`: strip all tool declarations and tool-bound prompt sections (rules, docs, skills,
+ *   extension sections), rewriting the leading `<tools>` tag to `(none)`.
+ * - `"rw"`: keep only `read` and `write` tool declarations, drop all other tools and tool-bound
+ *   prompt sections, and rewrite the leading `<tools>` tag to the kept read/write entries.
  */
-export function applyNoTools(messages: AgentMessage[]): AgentMessage[] {
+export function applyToolsMode(messages: AgentMessage[], mode: ToolsMode): AgentMessage[] {
+  const allowed = mode === "rw" ? RW_TOOLS : new Set<string>();
+  const keptToolNames: string[] = [];
+  if (allowed.size > 0) {
+    for (const message of messages) {
+      if (message.role !== "system" || !message.toolsAdded) continue;
+      for (const tool of message.toolsAdded) {
+        if (allowed.has(tool.name)) keptToolNames.push(tool.name);
+      }
+    }
+  }
   let seenSystem = false;
   let seenTools = false;
   const result: AgentMessage[] = [];
@@ -69,20 +98,31 @@ export function applyNoTools(messages: AgentMessage[]): AgentMessage[] {
       result.push(message);
       continue;
     }
-    const { toolsAdded: _added, toolsRemoved: _removed, ...rest } = message;
-    const sections = message.sections ? { ...message.sections } : undefined;
-    if (sections) {
-      delete sections.skills;
-      if (!seenTools && sections.tools !== undefined && sections.tools !== null) {
-        sections.tools = "<tools>\n(none)\n</tools>";
-        seenTools = true;
-      } else {
-        delete sections.tools;
+    const { toolsAdded, toolsRemoved, ...rest } = message;
+    const keptAdded = allowed.size > 0 ? toolsAdded?.filter((tool) => allowed.has(tool.name)) : undefined;
+    const keptRemoved = allowed.size > 0 ? toolsRemoved?.filter((ref) => allowed.has(ref.name)) : undefined;
+    let sections: SystemMessage["sections"] | undefined;
+    if (message.sections) {
+      sections = {};
+      for (const [key, value] of Object.entries(message.sections)) {
+        if (RESTRICTED_TOOLS_KEPT_SECTIONS.has(key)) {
+          sections[key] = value;
+        } else if (key === "tools" && !seenTools && typeof value === "string") {
+          sections.tools = renderToolsSection(value, allowed, keptToolNames);
+          seenTools = true;
+        }
       }
     }
     const emptyText = rest.content === "" || (Array.isArray(rest.content) && rest.content.length === 0);
-    if (seenSystem && emptyText && (!sections || Object.keys(sections).length === 0)) continue;
-    result.push(sections ? { ...rest, sections } : rest);
+    const hasTools = Boolean(keptAdded?.length || keptRemoved?.length);
+    if (seenSystem && emptyText && !hasTools && (!sections || Object.keys(sections).length === 0)) continue;
+    const next: SystemMessage = {
+      ...rest,
+      ...(sections ? { sections } : {}),
+      ...(keptAdded?.length ? { toolsAdded: keptAdded } : {}),
+      ...(keptRemoved?.length ? { toolsRemoved: keptRemoved } : {}),
+    };
+    result.push(next);
     seenSystem = true;
   }
   return result;

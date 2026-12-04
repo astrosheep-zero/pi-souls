@@ -8,7 +8,7 @@ export { isSoulName } from "./soul-selection.ts";
 
 export const ENTRY_TYPE = "pi-souls:selection";
 export const NAKED_ENTRY_TYPE = "pi-souls:naked";
-export const NOTOOLS_ENTRY_TYPE = "pi-souls:notools";
+export const TOOLS_ENTRY_TYPE = "pi-souls:tools";
 export interface Selection {
   name: string;
   source: "session" | "model" | "default";
@@ -27,27 +27,30 @@ export function unmatchableModelKeys(config: SoulConfig): string[] {
 export type SoulOverride = string | null | undefined;
 /** true/false overrides naked mode for the session; undefined follows the --naked flag. */
 export type NakedOverride = boolean | undefined;
-export type NoToolsOverride = boolean | undefined;
+/** Session tool restriction: none strips all tools, rw keeps read+write only, undefined follows defaults. */
+export type ToolsMode = "none" | "rw";
+export type ToolsOverride = ToolsMode | undefined;
+export const isToolsMode = (value: unknown): value is ToolsMode =>
+  value === "none" || value === "rw";
 
-/** Read a boolean session toggle from the active branch, never a second in-memory authority. */
-function sessionToggle(branch: readonly SessionEntry[], customType: string, field: string, error: string): boolean | undefined {
+/** Read a session setting from the active branch, never a second in-memory authority. */
+function sessionEntry<T>(branch: readonly SessionEntry[], customType: string, field: string, valid: (value: unknown) => value is T, error: string): T | undefined {
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
     if (entry.type !== "custom" || entry.customType !== customType) continue;
     const value = object(entry.data) && entry.data.version === 1 ? entry.data[field] : undefined;
-    if (value !== null && typeof value !== "boolean") throw new Error(error);
+    if (value !== null && !valid(value)) throw new Error(error);
     return value ?? undefined;
   }
   return undefined;
 }
 
 export const sessionNaked = (branch: readonly SessionEntry[]): NakedOverride =>
-  sessionToggle(branch, NAKED_ENTRY_TYPE, "naked", "Corrupted naked entry. Run /soul reset");
+  sessionEntry(branch, NAKED_ENTRY_TYPE, "naked", (value): value is boolean => typeof value === "boolean", "Corrupted naked entry. Run /soul reset");
 export const resolveNaked = (override: NakedOverride, flag = false): boolean => override ?? flag;
 
-export const sessionNoTools = (branch: readonly SessionEntry[]): NoToolsOverride =>
-  sessionToggle(branch, NOTOOLS_ENTRY_TYPE, "notools", "Corrupted notools entry. Run /notools off");
-export const resolveNoTools = (override: NoToolsOverride): boolean => override ?? false;
+export const sessionTools = (branch: readonly SessionEntry[]): ToolsOverride =>
+  sessionEntry(branch, TOOLS_ENTRY_TYPE, "tools", isToolsMode, "Corrupted tools entry. Run /soul tools reset");
 
 /** Read the active branch, never the whole session file or a second in-memory authority. */
 export function sessionSoul(branch: readonly SessionEntry[]): SoulOverride {

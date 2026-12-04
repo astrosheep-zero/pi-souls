@@ -2,9 +2,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { buildSessionProjection, type BuildSystemPromptOptions, type ExtensionAPI, type ExtensionContext, type ProjectedSessionEntry, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { applyNakedSoul, applyNoTools, applySoul, replaceForcedPreamble } from "./prompt.ts";
+import { applyNakedSoul, applySoul, applyToolsMode, replaceForcedPreamble } from "./prompt.ts";
 import { footerText, resolvePresence, resolvePerception, selectionPresence, type Presence } from "./presence.ts";
-import { ENTRY_TYPE, NAKED_ENTRY_TYPE, NOTOOLS_ENTRY_TYPE, effectiveSoul, isSoulName, lastTimeNoteTimestamp, lastUserMessageTimestamp, listSouls, readConfig, readSoul, resolveNaked, resolveNoTools, resolveSoul, sessionNaked, sessionNoTools, sessionSoul, unmatchableModelKeys, type Selection, type SoulVariables } from "./souls.ts";
+import { ENTRY_TYPE, NAKED_ENTRY_TYPE, TOOLS_ENTRY_TYPE, effectiveSoul, isSoulName, isToolsMode, lastTimeNoteTimestamp, lastUserMessageTimestamp, listSouls, readConfig, readSoul, resolveNaked, resolveSoul, sessionNaked, sessionSoul, sessionTools, unmatchableModelKeys, type Selection, type SoulVariables, type ToolsMode } from "./souls.ts";
 import { timePerception } from "./time.ts";
 import { TRANSITION_ENTRY_TYPE, TRANSITION_MESSAGE_TYPE, readTransition, sameTransition, type Transition } from "./transitions.ts";
 import { appendDivider, registerPresenceUI, setFooter } from "./ui.ts";
@@ -24,9 +24,9 @@ const wakeSource = (reason: string): Extract<Moment, { kind: "wake" }>["source"]
   return undefined;
 };
 
-function describe(selection: Selection | undefined, model: ExtensionContext["model"], suppressed = false, soulless = false, naked = false, notools = false): string {
+function describe(selection: Selection | undefined, model: ExtensionContext["model"], suppressed = false, soulless = false, naked = false, tools?: ToolsMode): string {
   const suffix = (detail?: string) => {
-    const parts = [detail, naked ? "naked" : undefined, notools ? "notools" : undefined].filter(Boolean);
+    const parts = [detail, naked ? "naked" : undefined, tools ? `tools: ${tools}` : undefined].filter(Boolean);
     return parts.length ? ` (${parts.join(", ")})` : "";
   };
   if (!selection) return `none${suffix(soulless ? "soulless" : suppressed ? "custom prompt" : undefined)}`;
@@ -93,11 +93,26 @@ function toolBatches(messages: readonly AgentMessage[]) {
 export default function soulsExtension(pi: ExtensionAPI) {
   registerPresenceUI(pi);
   pi.registerFlag("soulless", { description: "Skip default souls (session /soul still wins)", type: "boolean", default: false });
-  pi.registerFlag("naked", { description: "Naked soul mode: system prompt contains only the soul", type: "boolean", default: false });
+  pi.registerFlag("naked", { description: "Naked mode: system prompt contains only the soul (or empty)", type: "boolean", default: false });
   const soulless = () => pi.getFlag("soulless") === true || /^(1|true)$/i.test(process.env.SOULLESS ?? "");
   const nakedFlag = () => pi.getFlag("naked") === true;
   const isNaked = (branch: readonly SessionEntry[]) => resolveNaked(sessionNaked(branch), nakedFlag());
-  const isNoTools = (branch: readonly SessionEntry[]) => resolveNoTools(sessionNoTools(branch));
+  const toolsMode = (branch: readonly SessionEntry[]) => sessionTools(branch);
+  // Other extensions (notesoup, renderers) ask for naked/tools state without importing internals.
+  pi.events?.on("pi-souls:state", (query: unknown) => {
+    if (!query || typeof query !== "object") return;
+    const state = query as { branch?: readonly SessionEntry[]; naked?: boolean; tools?: ToolsMode | null };
+    try {
+      state.naked = state.branch ? isNaked(state.branch) : nakedFlag();
+    } catch {
+      state.naked = nakedFlag();
+    }
+    try {
+      state.tools = state.branch ? (toolsMode(state.branch) ?? null) : null;
+    } catch {
+      state.tools = null;
+    }
+  });
   // Argument completion has no context; remember where the session runs for relative soulsDir.
   let cwd = process.cwd();
   // A problem is reported when it appears or changes, not on every request of a tool loop.
@@ -214,7 +229,7 @@ export default function soulsExtension(pi: ExtensionAPI) {
       return;
     }
     // The forced prompt may have been rebuilt from the projected text: put the base identity back.
-    if (forcedProjection.basePreamble !== undefined && options.forceSystemPrompt.includes(forcedProjection.body)) {
+    if (forcedProjection.basePreamble !== undefined && forcedProjection.body !== "" && options.forceSystemPrompt.includes(forcedProjection.body)) {
       options.forceSystemPrompt = options.forceSystemPrompt.replace(forcedProjection.body, () => forcedProjection!.basePreamble!);
     }
   };
@@ -226,13 +241,14 @@ export default function soulsExtension(pi: ExtensionAPI) {
       const config = readConfig(pi.getSettings(), ctx.cwd);
       const branch = ctx.sessionManager.getBranch();
       const selection = resolveSoul(config, sessionSoul(branch), model, soulless());
-      const notools = isNoTools(branch);
+      const naked = isNaked(branch);
+      const tools = toolsMode(branch);
       // Before the host reports prompt options, only a session choice is provably effective.
       if (!known && selection && selection.source !== "session") {
-        setFooter(ctx, footerText(undefined, false, notools));
+        setFooter(ctx, footerText(undefined, naked, tools));
         return;
       }
-      setFooter(ctx, footerText(selectionPresence(config, effectiveSoul(selection, customPrompt), soulVariables(ctx)), isNaked(branch), notools));
+      setFooter(ctx, footerText(selectionPresence(config, effectiveSoul(selection, customPrompt), soulVariables(ctx)), naked, tools));
     } catch {
       setFooter(ctx, undefined);
     }
@@ -294,11 +310,11 @@ export default function soulsExtension(pi: ExtensionAPI) {
       const branch = ctx.sessionManager.getBranch();
       const selection = effectiveSoul(resolveSoul(config, sessionSoul(branch), ctx.model, soulless()), options.customPrompt);
       const naked = isNaked(branch);
-      if (!selection || (!naked && basePreamble === undefined)) {
+      if (!naked && (!selection || basePreamble === undefined)) {
         options.forceSystemPrompt = previous.original;
         return;
       }
-      const body = readSoul(config.dir, selection.name, soulVariables(ctx)).body;
+      const body = selection ? readSoul(config.dir, selection.name, soulVariables(ctx)).body : "";
       const projected = naked
         ? body
         : previous.original.includes(basePreamble!) ? previous.original.replace(basePreamble!, () => body) : previous.original;
@@ -310,58 +326,24 @@ export default function soulsExtension(pi: ExtensionAPI) {
     }
   });
 
-  pi.registerCommand("notools", {
-    description: "Toggle tool declarations: /notools [on|off]",
-    getArgumentCompletions: (prefix) => {
-      const modes = [
-        { value: "on", label: "on", description: "Strip all tool declarations" },
-        { value: "off", label: "off", description: "Restore tool declarations" },
-      ];
-      const matches = modes.filter((item) => item.value.startsWith(prefix.trim()));
-      return matches.length ? matches : null;
-    },
-    handler: async (args, ctx) => {
-      if (!ctx.isIdle()) {
-        ctx.ui.notify("Busy. Try again after this run.", "warning");
-        return;
-      }
-      try {
-        const input = args.trim();
-        if (input !== "" && input !== "on" && input !== "off") {
-          ctx.ui.notify("Usage: /notools [on|off]", "warning");
-          return;
-        }
-        let current = false;
-        let corrupted = false;
-        try {
-          current = isNoTools(ctx.sessionManager.getBranch());
-        } catch {
-          corrupted = true;
-        }
-        const target = input === "" ? !current : input === "on";
-        if (!corrupted && current === target) {
-          refreshFooter(ctx, promptValue());
-          ctx.ui.notify(`No tools: already ${target ? "on" : "off"}`, "info");
-          return;
-        }
-        pi.appendEntry(NOTOOLS_ENTRY_TYPE, { version: 1, notools: target });
-        refreshFooter(ctx, promptValue());
-        ctx.ui.notify(`No tools: ${target ? "on" : "off"}`, "info");
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-      }
-    },
-  });
-
   pi.registerCommand("soul", {
-    description: "Soul: /soul [@name|naked|clear|reset|reload]",
+    description: "Soul: /soul [@name|naked|tools|clear|reset|reload]",
     getArgumentCompletions: (prefix) => {
       try {
         const leading = prefix.trimStart();
         if (leading.startsWith("naked ")) {
           const modes = [
-            { value: "naked on", label: "naked on", description: "System prompt contains only the soul" },
+            { value: "naked on", label: "naked on", description: "System prompt contains only the soul (or empty)" },
             { value: "naked off", label: "naked off", description: "Restore full system prompt" },
+          ];
+          const matches = modes.filter((item) => item.value.startsWith(leading));
+          return matches.length ? matches : null;
+        }
+        if (leading.startsWith("tools ")) {
+          const modes = [
+            { value: "tools none", label: "tools none", description: "Strip all tools" },
+            { value: "tools rw", label: "tools rw", description: "Keep only read and write tools" },
+            { value: "tools reset", label: "tools reset", description: "Restore default tools" },
           ];
           const matches = modes.filter((item) => item.value.startsWith(leading));
           return matches.length ? matches : null;
@@ -369,7 +351,8 @@ export default function soulsExtension(pi: ExtensionAPI) {
         const souls = listSouls(readConfig(pi.getSettings(), cwd).dir).map((name) => ({ value: `@${name}`, label: `@${name}` }));
         const items = [
           ...souls,
-          { value: "naked", label: "naked", description: "Toggle naked mode (system prompt = soul only)" },
+          { value: "naked", label: "naked", description: "Toggle naked mode (soul-only or empty system prompt)" },
+          { value: "tools", label: "tools", description: "Tool mode: none, rw (read/write), or reset" },
           { value: "clear", label: "clear", description: "Disable souls for this session" },
           { value: "reset", label: "reset", description: "Follow defaults again" },
           { value: "reload", label: "reload", description: "Re-read the active soul and perception" },
@@ -395,7 +378,7 @@ export default function soulsExtension(pi: ExtensionAPI) {
         const resolved = () => resolveSoul(config, override(), ctx.model, soulless());
         const active = () => effectiveSoul(resolved(), prompt);
         const naked = () => isNaked(ctx.sessionManager.getBranch());
-        const notools = () => isNoTools(ctx.sessionManager.getBranch());
+        const tools = () => toolsMode(ctx.sessionManager.getBranch());
         const activeName = () => {
           try {
             return active()?.name;
@@ -416,7 +399,7 @@ export default function soulsExtension(pi: ExtensionAPI) {
         const now = () => {
           const configured = resolved();
           const selection = effectiveSoul(configured, prompt);
-          return describe(selection, ctx.model, selection === undefined && configured !== undefined, soulless() || override() === null, naked(), notools());
+          return describe(selection, ctx.model, selection === undefined && configured !== undefined, soulless() || override() === null, naked(), tools());
         };
 
         if (input === "naked" || input === "naked on" || input === "naked off") {
@@ -435,8 +418,34 @@ export default function soulsExtension(pi: ExtensionAPI) {
           }
           pi.appendEntry(NAKED_ENTRY_TYPE, { version: 1, naked: target });
           refresh();
-          const note = target && !active() ? " (no active soul)" : "";
-          return notify(`Naked: ${target ? "on" : "off"}${note}. Soul: ${now()}`);
+          return notify(`Naked: ${target ? "on" : "off"}. Soul: ${now()}`);
+        }
+
+        if (input === "tools" || input.startsWith("tools ")) {
+          const arg = input === "tools" ? "" : input.slice("tools ".length).trim();
+          if (arg === "") {
+            refresh();
+            return notify(`Tools: ${tools() ?? "default"}. Usage: /soul tools <none|rw|reset>`);
+          }
+          if (arg !== "reset" && !isToolsMode(arg)) {
+            ctx.ui.notify("Usage: /soul tools <none|rw|reset>", "warning");
+            return;
+          }
+          const target: ToolsMode | undefined = arg === "reset" ? undefined : arg;
+          let current: ToolsMode | undefined;
+          let corrupted = false;
+          try {
+            current = tools();
+          } catch {
+            corrupted = true;
+          }
+          if (!corrupted && current === target) {
+            refresh();
+            return notify(`Tools: already ${target ?? "default"}. Soul: ${now()}`);
+          }
+          pi.appendEntry(TOOLS_ENTRY_TYPE, { version: 1, tools: target ?? null });
+          refresh();
+          return notify(`Tools: ${target ?? "reset"}. Soul: ${now()}`);
         }
 
         if (input === "clear" || input === "reset") {
@@ -448,14 +457,20 @@ export default function soulsExtension(pi: ExtensionAPI) {
             // Either command can repair a damaged choice.
           }
           let nakedUnchanged = true;
+          let toolsUnchanged = true;
           if (input === "reset") {
             try {
               nakedUnchanged = sessionNaked(ctx.sessionManager.getBranch()) === undefined;
             } catch {
               nakedUnchanged = false;
             }
+            try {
+              toolsUnchanged = sessionTools(ctx.sessionManager.getBranch()) === undefined;
+            } catch {
+              toolsUnchanged = false;
+            }
           }
-          if (soulUnchanged && nakedUnchanged) {
+          if (soulUnchanged && nakedUnchanged && toolsUnchanged) {
             refresh();
             return notify(`${input === "clear" ? "Already soulless" : "Already following defaults"}. Soul: ${now()}`);
           }
@@ -465,6 +480,9 @@ export default function soulsExtension(pi: ExtensionAPI) {
           }
           if (!nakedUnchanged) {
             pi.appendEntry(NAKED_ENTRY_TYPE, { version: 1, naked: null });
+          }
+          if (!toolsUnchanged) {
+            pi.appendEntry(TOOLS_ENTRY_TYPE, { version: 1, tools: null });
           }
           const after = loadedName(active()?.name);
           if (before !== after) appendDivider(pi, after ?? null);
@@ -492,7 +510,7 @@ export default function soulsExtension(pi: ExtensionAPI) {
           const missing = selection && !available.includes(selection.name) ? " (missing)" : "";
           const ignored = unmatchableModelKeys(config);
           return notify([
-            `Soul: ${describe(selection, ctx.model, selection === undefined && configured !== undefined, soulless() || override() === null, naked(), notools())}${missing}`,
+            `Soul: ${describe(selection, ctx.model, selection === undefined && configured !== undefined, soulless() || override() === null, naked(), tools())}${missing}`,
             `Souls: ${available.map((name) => `@${name}`).join(", ") || "none"}`,
             `Dir: ${tilde(config.dir)}`,
             ...(ignored.length ? [`Ignored keys: ${ignored.join(", ")}`] : []),
@@ -500,7 +518,7 @@ export default function soulsExtension(pi: ExtensionAPI) {
         }
 
         if (!input.startsWith("@") || !isSoulName(input.slice(1))) {
-          ctx.ui.notify("Usage: /soul [@<name>|naked|clear|reset|reload]", "warning");
+          ctx.ui.notify("Usage: /soul [@<name>|naked|tools|clear|reset|reload]", "warning");
           return;
         }
 
@@ -646,11 +664,11 @@ export default function soulsExtension(pi: ExtensionAPI) {
     }
     projection = undefined;
     let naked = false;
-    let notools = false;
+    let tools: ToolsMode | undefined;
     try {
       const branch = ctx.sessionManager.getBranch();
       naked = isNaked(branch);
-      notools = isNoTools(branch);
+      tools = toolsMode(branch);
     } catch (error) {
       restoreForcedProjection();
       projection = { known: false, soul: null };
@@ -659,25 +677,25 @@ export default function soulsExtension(pi: ExtensionAPI) {
     }
     try {
       const presence = presenceFor(ctx, options?.customPrompt);
-      if (!presence) {
+      if (!presence && !naked) {
         projection = { known: true, soul: null };
-        setFooter(ctx, footerText(undefined, false, notools));
+        setFooter(ctx, footerText(undefined, false, tools));
         reported = undefined;
-        return notools ? { messages: applyNoTools(event.messages) } : undefined;
+        return tools ? { messages: applyToolsMode(event.messages, tools) } : undefined;
       }
-      const projected = project(event.messages, presence.body, naked, ctx);
-      const messages = notools ? applyNoTools(projected) : projected;
-      projection = { known: true, soul: presence.selection.name };
-      setFooter(ctx, footerText(presence, naked, notools));
+      const projected = project(event.messages, presence?.body ?? "", naked, ctx);
+      const messages = tools ? applyToolsMode(projected, tools) : projected;
+      projection = { known: true, soul: presence?.selection.name ?? null };
+      setFooter(ctx, footerText(presence, naked, tools));
       reported = undefined;
       return messages && { messages };
     } catch (error) {
       // A failed soul load or re-render must neither leave a previous soul in the forced prompt nor re-enable tools.
       restoreForcedProjection();
       projection = { known: false, soul: null };
-      setFooter(ctx, footerText(undefined, false, notools));
+      setFooter(ctx, footerText(undefined, false, tools));
       report(error, ctx);
-      return notools ? { messages: applyNoTools(event.messages) } : undefined;
+      return tools ? { messages: applyToolsMode(event.messages, tools) } : undefined;
     }
   });
 

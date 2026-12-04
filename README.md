@@ -11,20 +11,20 @@ pi install npm:@astrosheep/pi-souls
 ```text
 /soul            # current soul and list
 /soul @faye      # use faye for this session
-/soul naked      # toggle naked mode (system prompt = soul only)
+/soul naked      # toggle naked mode (soul-only or empty system prompt)
 /soul naked on   # enable naked mode for this session
 /soul naked off  # disable naked mode for this session
+/soul tools none  # strip all tools for this session
+/soul tools rw    # keep only read and write tools for this session
+/soul tools reset # restore Pi's default tools for this session
 /soul clear      # disable souls for this session
 /soul reset      # follow defaults again
 /soul reload     # re-read the active SOUL and its perception
-/notools         # toggle tool declarations (on/off)
-/notools on      # strip all tool declarations for this session
-/notools off     # restore tool declarations
 ```
 
-Tab-complete offers `@name`, `naked` (plus `naked on` / `naked off`), `clear`, `reset`, and `reload`. Soul names matching commands are selected with `@`, such as `@naked`, `@clear`, or `@reset`.
+Tab-complete offers `@name`, `naked` (plus `naked on` / `naked off`), `tools` (plus `tools none` / `tools rw` / `tools reset`), `clear`, `reset`, and `reload`. Soul names matching commands are selected with `@`, such as `@naked`, `@tools`, `@clear`, or `@reset`.
 
-`/soul clear` keeps souls off for this session, including model changes, resume, and fork. `/soul reset` removes that override, any manual soul selection, and any session naked override, restoring model, global, and CLI defaults. `/soul @<name>` selects a soul again after clearing.
+`/soul clear` keeps souls off for this session, including model changes, resume, and fork. `/soul reset` removes that override, any manual soul selection, and any session `naked` or `tools` overrides, restoring model, global, and CLI defaults. `/soul @<name>` selects a soul again after clearing.
 
 `/soul reload` validates the active body and Liquid fragments, refreshes the footer, and reloads its perception on the next moment. It changes no selection and starts no model request; the next request uses the current soul body.
 
@@ -36,9 +36,9 @@ pi --naked
 
 `--soulless` (`SOULLESS=1` or `true`) skips settings souls for this process; `0`, `false`, or unset does not. A session `/soul @<name>` still wins, including resumed selections. `/soul clear` disables souls for the session; `/soul reset` follows defaults, which remain off while this flag is set.
 
-`--naked` strips the request system prompt down to the active soul body only (dropping Pi's built-in sections, project context, skills, cwd, extension sections, and forced addenda while keeping tool declarations intact). When no soul is active, naked mode leaves Pi's prompt untouched. `/soul naked` (or `/soul naked on` / `/soul naked off`) overrides `--naked` for the active branch, including resume, fork, and tree navigation; `/soul reset` returns to the `--naked` default.
+`--naked` strips the request system prompt down to the active soul body only—or an empty prompt when no soul is active—dropping Pi's built-in sections, project context, skills, cwd, extension sections, and forced addenda while keeping tool declarations intact. `/soul naked` (or `/soul naked on` / `/soul naked off`) overrides `--naked` for the active branch, including resume, fork, and tree navigation; `/soul reset` returns to the `--naked` default.
 
-`/notools` strips every tool declaration from the request at request time, unconditionally, even when earlier turns in the history contain tool calls or tool results. It rewrites the leading `<tools>` section to an empty declaration, drops skill declarations and later tool/skill update deltas, and leaves durable history untouched. `/notools` toggles the per-session override, `/notools on` and `/notools off` set it explicitly, and branch navigation replays the choice. `/notools` is orthogonal to `/soul` and `/soul naked`: `/soul reset` leaves it alone, and it keeps stripping while no soul is active. Each request rebuilds the strip, so nothing durable is removed.
+`/soul tools <none|rw|reset>` filters tool declarations and tool-bound prompt sections at request time without touching durable history, even when earlier turns contain tool calls or results. `none` strips all tools and rewrites the leading `<tools>` tag to `(none)`; `rw` keeps only `read` and `write` (no `edit`, `bash`, `codemode`, MCP, or extension tools) and rewrites `<tools>` to those kept entries; `reset` clears the session override back to Pi's default tools. Both `none` and `rw` drop tool rules, Pi docs, skills, extension sections (such as `notesoup_*` and `meantime`), and later tool/section deltas while keeping identity, addendum, project context, and `cwd` intact. Branch navigation replays the choice, `/soul reset` also clears the tools override, and restricted modes still apply while no soul is active or combined with `/soul naked`.
 
 ## Souls
 

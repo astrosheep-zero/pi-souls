@@ -1,5 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { effectiveSoul, isSoulName, readSoul, resolveSoul, sessionSoul, soulPerceptionPath, type Selection, type SoulConfig, type SoulVariables } from "./souls.ts";
+import { effectiveSoul, isSoulName, readSoul, resolveSoul, sessionSoul, soulPerceptionPath, type Selection, type SoulConfig, type SoulVariables, type ToolsMode } from "./souls.ts";
 
 export const FOOTER_KEY = "soul";
 export const PRESENCE_ENTRY_TYPE = "pi-souls:presence";
@@ -29,10 +29,10 @@ export function resolvePresence(config: SoulConfig, branch: readonly SessionEntr
   return selectionPresence(config, effectiveSoul(resolveSoul(config, sessionSoul(branch), model, soulless), customPrompt), variables);
 }
 
-export function footerText(presence: Presence | undefined, naked = false, notools = false): string | undefined {
-  if (!presence) return notools ? "notools" : undefined;
+export function footerText(presence: Presence | undefined, naked = false, tools?: ToolsMode): string | undefined {
+  const modes = [naked ? "naked" : undefined, tools ? `tools: ${tools}` : undefined].filter(Boolean);
+  if (!presence) return modes.length ? modes.join(", ") : undefined;
   const label = presence.icon ?? presence.selection.name;
-  const modes = [naked ? "naked" : undefined, notools ? "notools" : undefined].filter(Boolean);
   return modes.length ? `${label} (${modes.join(", ")})` : label;
 }
 
