@@ -1,6 +1,6 @@
 {
   "name": "pi-souls",
-  "version": "0.3.6",
+  "version": "0.8.1",
   "description": "Souls with model-specific defaults for Claude Code.",
   "author": {
     "name": "AstroSheep"
