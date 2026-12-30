@@ -3,6 +3,7 @@ import {
   bgImageStyle,
   hitSlop,
   parseRgb,
+  rowSpacing,
   typography,
   type PluginPlatform,
   type TypographyStyle,
@@ -309,6 +310,7 @@ export function PerceptionRow({ item, layout, theme, timestamp }: PluginTimeline
         paddingVertical: ROW_PAD_Y,
         paddingLeft: 22.5,
         paddingRight: 4,
+        marginBottom: rowSpacing.marginBottom,
         position: "relative",
         opacity: isLong && pressed ? 0.78 : 1,
       })}
